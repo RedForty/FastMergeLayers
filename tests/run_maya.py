@@ -140,7 +140,7 @@ class MergeTests(unittest.TestCase):
         before = sample(plugs)
         cmds.undoInfo(state=True)
         cmds.flushUndo()
-        failure = patch("fast_merge_layers.verify", side_effect=ValueError("injected"))
+        failure = patch("fastMergeLayers.verify", side_effect=ValueError("injected"))
         with failure, self.assertRaisesRegex(ValueError, "injected"):
             merge_layers(layers)
         self.assertCountEqual(cmds.ls(type="animLayer"), layers)
@@ -216,7 +216,7 @@ if __name__ == "__main__":
         from maya import cmds
         from maya.api import OpenMaya as om
 
-        from fast_merge_layers import merge_layers
+        from fastMergeLayers import merge_layers
 
         if not cmds.about(batch=True):
             raise RuntimeError("Standalone session required")

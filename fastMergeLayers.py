@@ -736,7 +736,7 @@ def install_shelf():
     button = shelf + "|FastMergeLayersBeta"
     if cmds.shelfButton(button, exists=True):
         cmds.deleteUI(button)
-    prefix = "import fast_merge_layers; fast_merge_layers."
+    prefix = f"import {__name__} as fml; fml."
     button = cmds.shelfButton(
         "FastMergeLayersBeta",
         parent=shelf,

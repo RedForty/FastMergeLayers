@@ -4,7 +4,7 @@ A single Python file for merging Maya animation layers. No compiled plug-in or t
 
 ## Install
 
-1. Save [fast_merge_layers.py](https://raw.githubusercontent.com/RedForty/FastMergeLayers/develop/fast_merge_layers.py) in your Maya scripts folder. Keep the filename. Run the following in a Python tab in Maya to locate your user scripts folder if needed.
+1. Save [fastMergeLayers.py](https://raw.githubusercontent.com/RedForty/FastMergeLayers/develop/fastMergeLayers.py) in your Maya scripts folder. Keep the filename. Run the following in a Python tab in Maya to locate your user scripts folder if needed.
 
    ~~~python
    import maya.cmds as cmds
@@ -14,11 +14,13 @@ A single Python file for merging Maya animation layers. No compiled plug-in or t
 2. Restart Maya, select a shelf, then run this once in a Python tab.
 
    ~~~python
-   import fast_merge_layers
-   fast_merge_layers.install_shelf()
+   import fastMergeLayers
+   fastMergeLayers.install_shelf()
    ~~~
 
-The installer adds a **Fast Merge** button to the current shelf. Running it again replaces that button on the same shelf. For a custom shelf the Python command is simply `fast_merge_layers.run()` after importing the module.
+If you cloned the repository into your scripts folder as `FastMergeLayers`, use `from FastMergeLayers import fastMergeLayers` in place of the standalone import. Reinstall existing shelf buttons after upgrading to the renamed file.
+
+The installer adds a **Fast Merge** button to the current shelf. Running it again replaces that button on the same shelf. For a custom shelf the Python command is simply `fastMergeLayers.run()` after importing the module.
 
 ## First run on a rig
 
@@ -41,7 +43,7 @@ Partial stacks and recognized unsupported inputs such as custom attributes, driv
 ## Python API
 
 ~~~python
-import fast_merge_layers as fml
+import fastMergeLayers as fml
 
 fml.run()                         # Current selection
 fml.run_legacy()                  # Original Maya merge
