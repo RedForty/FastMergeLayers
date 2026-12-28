@@ -1,6 +1,6 @@
 # FastMergeLayers 2.0 beta
 
-A single Python file for merging Maya animation layers. No compiled plug-in or third-party package is required. The stable version remains on [main](https://github.com/RedForty/FastMergeLayers/tree/main).
+The default Maya animation layer merger runs from one Python file. An optional [experimental C++ bake](#experimental-c-bake) is available for Windows Maya 2025. The stable version remains on [main](https://github.com/RedForty/FastMergeLayers/tree/main).
 
 ## Install
 
@@ -21,6 +21,30 @@ A single Python file for merging Maya animation layers. No compiled plug-in or t
 If you cloned the repository into your scripts folder as `FastMergeLayers`, use `from FastMergeLayers import fastMergeLayers` in place of the standalone import. Reinstall existing shelf buttons after upgrading to the renamed file.
 
 The installer adds a **Fast Merge** button to the current shelf. Running it again replaces that button on the same shelf. For a custom shelf the Python command is simply `fastMergeLayers.run()` after importing the module.
+
+## Experimental C++ bake
+
+Clone the complete `develop` branch as `FastMergeLayers` inside your Maya scripts directory. The repository includes source code. Build the plug-in once on Windows x64 with Visual Studio 2022 (Desktop development with C++), CMake 3.21 or newer, and the Maya 2025 developer kit. From the checkout root in PowerShell run
+
+~~~powershell
+.\native\build.cmd
+& "C:\Program Files\Autodesk\Maya2025\bin\mayapy.exe" tests/run_maya.py --native
+~~~
+
+The default SDK root is `C:/Program Files/Autodesk/Maya2025`. If your developer kit is elsewhere, run `.\native\build.cmd "-DMAYA_SDK=D:/path/to/devkit"` with the folder containing `include/maya` and `lib`. The build installs `native/plug-ins/2025/FastMergeNative.mll` inside the checkout. For a workstation without build tools, copy the two Python files and that binary together, preserving their relative paths. Close Maya before replacing a loaded plug-in.
+
+In Maya 2025, select a shelf and run
+
+~~~python
+from FastMergeLayers import fastMergeLayers
+fastMergeLayers.install_shelf()
+~~~
+
+Right-click **Fast Merge** and select **C++ Bake (Experimental)**, or call `fastMergeLayers.run_cpp()`. Left-click continues to run Python. Maya loads the plug-in on first use. Leave it loaded while its commands are in the undo queue.
+
+Use a copy of your scene. Select the full stack including BaseAnimation. The C++ command replaces transform curves with linear keys on every whole frame across the keyed range and removes the detail layers. It preserves the evaluation mode and timeline layout while suspending drawing. It rejects partial stacks, muted or soloed layers, unsupported graphs, out-of-range weights and detected ambiguous rotations. There is no automatic fallback. Use the Python path for these cases.
+
+The command checks connections, key times and values against computed samples. The optional test suite also compares Maya's evaluated animation before and after merging, including Undo and Redo. The shelf command does not perform that independent comparison. The plug-in is experimental and has only been tested on Windows Maya 2025.
 
 ## First run on a rig
 

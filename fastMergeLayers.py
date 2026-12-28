@@ -729,6 +729,15 @@ def merge_animLayers(delete_baked=True):
     return run(delete_baked)
 
 
+def run_cpp():
+    """Load the optional C++ adapter only on explicit request."""
+    if __package__:
+        from . import fastMergeNative
+    else:
+        import fastMergeNative
+    return fastMergeNative.run()
+
+
 def install_shelf():
     """Install or update the button on the current Maya shelf."""
     top = mel.eval("$tmp=$gShelfTopLevel")
@@ -748,10 +757,18 @@ def install_shelf():
         command=prefix + "run()",
     )
     popup = cmds.popupMenu(parent=button, button=3)
-    for label, command in [
+    items = [
         ("Legacy Fast Merge", "run_legacy()"),
         ("Merge and validate every frame", "run(validate=True)"),
-    ]:
+    ]
+    from pathlib import Path
+
+    if (
+        cmds.about(version=True) == "2025"
+        and Path(__file__).with_name("fastMergeNative.py").is_file()
+    ):
+        items.append(("C++ Bake (Experimental)", "run_cpp()"))
+    for label, command in items:
         cmds.menuItem(
             parent=popup, label=label, sourceType="python", command=prefix + command
         )

@@ -102,7 +102,12 @@ class MergeTests(unittest.TestCase):
                 )
 
     def check_stack(
-        self, override=False, nested=False, passthrough=True, validate=False
+        self,
+        override=False,
+        nested=False,
+        passthrough=True,
+        validate=False,
+        native=False,
     ):
         layers, plugs, other = fixture(override, nested, passthrough)
         before = sample(plugs)
@@ -110,7 +115,10 @@ class MergeTests(unittest.TestCase):
         mode = cmds.evaluationManager(query=True, mode=True)
         cmds.undoInfo(state=True)
         cmds.flushUndo()
-        self.assertEqual(merge_layers(list(layers), validate=validate), "optimized")
+        if native:
+            fastMergeNative.merge_layers(layers)
+        else:
+            self.assertEqual(merge_layers(list(layers), validate=validate), "optimized")
         self.assertEqual(cmds.currentTime(query=True), 3)
         self.assertEqual(cmds.ls(selection=True, long=True), selection)
         self.assertEqual(cmds.evaluationManager(query=True, mode=True), mode)
@@ -195,6 +203,56 @@ class MergeTests(unittest.TestCase):
         self.check_stack(override=True, nested=True, passthrough=False)
 
 
+class NativeTests(unittest.TestCase):
+    check_stack = MergeTests.check_stack
+    check_result = MergeTests.check_result
+    check_values = MergeTests.check_values
+
+    def test_stacks(self):
+        for override, nested, passthrough in [
+            (False, False, True),
+            (True, False, True),
+            (True, True, True),
+            (True, True, False),
+        ]:
+            with self.subTest(
+                override=override, nested=nested, passthrough=passthrough
+            ):
+                self.check_stack(override, nested, passthrough, native=True)
+
+    def test_rejected_stack(self):
+        layers, plugs, _ = fixture(False, False, True)
+        with self.assertRaises(ValueError):
+            fastMergeNative.merge_layers(layers[:2])
+        for field in ("mute", "solo"):
+            cmds.setAttr(layers[-1] + "." + field, True)
+            with self.assertRaises(ValueError):
+                fastMergeNative.merge_layers(layers)
+            cmds.setAttr(layers[-1] + "." + field, False)
+        self.assertCountEqual(cmds.ls(type="animLayer"), layers)
+
+    def test_native_rollback(self):
+        layers, plugs, _ = fixture(True, True, True)
+        before = sample(plugs)
+        cmds.undoInfo(state=True)
+        cmds.flushUndo()
+        fastMergeNative.load()
+        sample_command = cmds.fastMergeSample
+
+        def fail_check(op, *args):
+            if op == "check":
+                raise ValueError("injected")
+            return sample_command(op, *args)
+
+        with (
+            patch.object(cmds, "fastMergeSample", fail_check),
+            self.assertRaisesRegex(ValueError, "injected"),
+        ):
+            fastMergeNative.merge_layers(layers)
+        self.assertCountEqual(cmds.ls(type="animLayer"), layers)
+        self.check_values(plugs, before)
+
+
 if __name__ == "__main__":
     if Path(sys.executable).stem.lower() != "mayapy":
         raise SystemExit("Run in a separate mayapy process")
@@ -202,11 +260,13 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     # Maya can hold mayaLog open until process exit on Windows. Let a
     # separate mayapy process finish before removing the temporary directory.
-    if sys.argv[1:] != ["--worker"]:
+    if "--worker" not in sys.argv:
         with tempfile.TemporaryDirectory(prefix="fast_merge_tests_") as prefs:
             env = dict(os.environ, MAYA_APP_DIR=prefs)
             raise SystemExit(
-                subprocess.call([sys.executable, __file__, "--worker"], env=env)
+                subprocess.call(
+                    [sys.executable, __file__, "--worker", *sys.argv[1:]], env=env
+                )
             )
 
     import maya.standalone
@@ -223,6 +283,12 @@ if __name__ == "__main__":
         cmds.evaluationManager(mode="off")
         print("Testing Maya", cmds.about(version=True), flush=True)
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(MergeTests)
+        if "--native" in sys.argv:
+            import fastMergeNative
+
+            suite.addTests(
+                unittest.defaultTestLoader.loadTestsFromTestCase(NativeTests)
+            )
         result = unittest.TextTestRunner(verbosity=2).run(suite)
     finally:
         maya.standalone.uninitialize()
