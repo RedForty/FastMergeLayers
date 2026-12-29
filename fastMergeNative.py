@@ -132,18 +132,30 @@ def _drawing():
             cmds.refresh(force=True)
 
 
+def _write(attrs, types, cols):
+    args = [v for triple in zip(attrs, types, cols) for v in triple]
+    created = cmds.fastMergeReplace(*args)
+    if len(created) != len(attrs):
+        raise RuntimeError("Incomplete replacement")
+    with fml._without_ui_undo():
+        for node, attr, col in zip(created, attrs, cols):
+            if _source(attr) != node + ".output" or _source(node + ".input"):
+                raise RuntimeError("Unexpected connection on " + attr)
+            cmds.fastMergeSample("check", node, col)
+
+
 def _bake(layers):
     root = cmds.animLayer(q=True, root=True)
     available = set(cmds.ls(type="animLayer") or [])
+    if isinstance(layers, str):
+        layers = [layers]
     layers = list(dict.fromkeys(layers or []))
     if not root or not layers or layers == [root]:
         raise ValueError("Select the animation layers or objects to bake.")
     if len(layers) == 1:
         layers.insert(0, root)
-    if set(layers) != available:
-        raise ValueError(
-            "C++ bake needs the whole layer stack including BaseAnimation. Select all layers."
-        )
+    if not set(layers) <= available:
+        raise ValueError("Unknown animation layer")
     if not cmds.undoInfo(q=True, state=True):
         raise RuntimeError("Enable Undo before baking.")
     for layer in layers:
@@ -153,6 +165,10 @@ def _bake(layers):
             or cmds.referenceQuery(layer, isNodeReferenced=True)
         ):
             raise ValueError("Protected layer: " + layer)
+    if set(layers) != available:
+        import sys
+
+        return fml.merge_layers(layers, _native=sys.modules[__name__])
     sources, attrs, types, frames = fml._plan(layers, root)
     if not _standard_stack():
         raise ValueError(
@@ -165,21 +181,11 @@ def _bake(layers):
         cmds.fastMergeSample("begin", frames.start, len(frames), 4)
         try:
             cols = capture(attrs)
-            args = [v for triple in zip(attrs, types, cols) for v in triple]
             with fml._transaction():
                 cmds.delete(sources)
                 if set(cmds.ls(type="animLayer") or []) != {root}:
                     raise RuntimeError("Unexpected layer stack")
-                created = cmds.fastMergeReplace(*args)
-                if len(created) != len(attrs):
-                    raise RuntimeError("Incomplete replacement")
-                with fml._without_ui_undo():
-                    for node, attr, col in zip(created, attrs, cols):
-                        if _source(attr) != node + ".output" or _source(
-                            node + ".input"
-                        ):
-                            raise RuntimeError("Unexpected connection on " + attr)
-                        cmds.fastMergeSample("check", node, col)
+                _write(attrs, types, cols)
         finally:
             cmds.fastMergeSample("end")
             with fml._without_ui_undo():
@@ -192,7 +198,7 @@ def _bake(layers):
 
 
 def merge_layers(layers):
-    """Bake a complete stack. Raise before writing on unsupported inputs."""
+    """Bake a full stack or solve the selected part of the layer graph."""
     global _active
     if _active:
         raise RuntimeError("C++ Fast Merge is already running.")

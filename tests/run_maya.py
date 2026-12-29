@@ -164,7 +164,7 @@ class MergeTests(unittest.TestCase):
         self.assertCountEqual(cmds.ls(type="animLayer"), layers)
         self.check_values(plugs, before)
 
-    def test_native_subset(self):
+    def test_base_subset(self):
         cmds.file(new=True, force=True)
         node = cmds.createNode("transform")
         plug = node + ".translateX"
@@ -183,7 +183,7 @@ class MergeTests(unittest.TestCase):
         cmds.undoInfo(state=True)
         cmds.flushUndo()
         cmds.optionVar(floatValue=("animLayerMergeByTime", 2.0))
-        self.assertEqual(merge_layers([root, layers[0]]), "legacy")
+        self.assertEqual(merge_layers([root, layers[0]], validate=True), "selective")
         self.assertTrue(cmds.objExists(layers[1]))
         self.assertFalse(cmds.objExists(layers[0]))
         self.assertEqual(cmds.optionVar(q="animLayerMergeByTime"), 2.0)
@@ -203,10 +203,149 @@ class MergeTests(unittest.TestCase):
         self.check_stack(override=True, nested=True, passthrough=False)
 
 
+def partial_fixture(case):
+    layers, plugs, other = fixture(False, False, True)
+    for i in (3, 4):
+        layer = cmds.animLayer("detail" + str(i))
+        layers.append(layer)
+        if case != "simple":
+            cmds.setAttr(layer + ".rotationAccumulationMode", 1)
+            cmds.setAttr(layer + ".scaleAccumulationMode", 1)
+            for t, w in [(-10, 0.35), (20, 0.72)]:
+                cmds.setKeyframe(layer + ".weight", time=t, value=w)
+        for index, attr in enumerate(plugs):
+            if case == "sparse" and i == 3 and attr.endswith("translateX"):
+                continue
+            cmds.animLayer(layer, e=True, attribute=attr)
+            for t in (-10, 20):
+                value = 0.02 * (index % 4 + 1) * i
+                if ".rotate" in attr:
+                    value *= 10
+                if ".scale" in attr:
+                    value += 1
+                cmds.setKeyframe(
+                    attr, animLayer=layer, time=t, value=value, noResolve=True
+                )
+    chosen = [layers[3], layers[4]]
+    if case in ("mixed", "gap_override", "opaque"):
+        cmds.setAttr(layers[3] + ".override", True)
+    if case.startswith("gap") or case == "opaque":
+        chosen = [layers[2], layers[4]]
+    if case == "opaque":
+        cmds.setAttr(layers[3] + ".passthrough", False)
+    if case == "siblings":
+        for layer in chosen:
+            cmds.animLayer(layer, e=True, parent=layers[2])
+    if case == "parent":
+        cmds.animLayer(layers[4], e=True, parent=layers[3])
+    if case == "unique":
+        extra = cmds.createNode("transform", name="extra") + ".translateY"
+        cmds.setAttr(extra, 7)
+        cmds.animLayer(layers[4], e=True, attribute=extra)
+        cmds.setKeyframe(extra, time=3, value=5, animLayer=layers[4], noResolve=True)
+        plugs.append(extra)
+    if case == "keep_child":
+        cmds.animLayer(layers[4], e=True, parent=layers[2])
+        chosen = [layers[2], layers[4]]
+        cmds.animLayer(layers[3], e=True, parent=layers[2])
+    if case == "middle":
+        chosen = [layers[1], layers[2]]
+    cmds.undoInfo(state=True)
+    cmds.flushUndo()
+    return layers, chosen, plugs
+
+
+class SelectiveTests(unittest.TestCase):
+    check_values = MergeTests.check_values
+
+    def exercise(self, case, merge):
+        layers, chosen, plugs = partial_fixture(case)
+        before = sample(plugs)
+
+        def untouched():
+            return {
+                l: [
+                    (
+                        curve,
+                        cmds.keyframe(curve, q=True, valueChange=True),
+                        cmds.keyframe(curve, q=True, timeChange=True),
+                    )
+                    for curve in sorted(
+                        cmds.animLayer(l, q=True, animCurves=True) or []
+                    )
+                ]
+                for l in layers
+                if l not in chosen
+            }
+
+        saved = untouched()
+
+        def check():
+            self.assertCountEqual(cmds.ls(type="animLayer"), set(layers) - {chosen[1]})
+            self.assertEqual(saved, untouched())
+            for attr in plugs:
+                curve = cmds.animLayer(chosen[0], q=True, findCurveForPlug=attr)[0]
+                self.assertEqual(
+                    cmds.keyframe(curve, q=True, timeChange=True), list(FRAMES)
+                )
+            self.check_values(plugs, before)
+
+        self.assertEqual(merge(chosen[::-1]), "selective")
+        self.assertEqual(cmds.undoInfo(q=True), 1)
+        check()
+        cmds.undo()
+        self.assertCountEqual(cmds.ls(type="animLayer"), layers)
+        self.check_values(plugs, before)
+        cmds.redo()
+        check()
+
+    def test_partial(self):
+        for case in (
+            "simple",
+            "middle",
+            "mixed",
+            "gap",
+            "gap_override",
+            "parent",
+            "siblings",
+            "sparse",
+            "unique",
+            "keep_child",
+        ):
+            with self.subTest(case=case):
+                self.exercise(case, merge_layers)
+
+    def test_selective_rollback(self):
+        layers, chosen, plugs = partial_fixture("mixed")
+        before = sample(plugs)
+        with (
+            patch("fastMergeLayers._verify_values", side_effect=ValueError("injected")),
+            self.assertRaisesRegex(ValueError, "injected"),
+        ):
+            merge_layers(chosen, validate=True)
+        self.assertCountEqual(cmds.ls(type="animLayer"), layers)
+        self.check_values(plugs, before)
+
+    def test_occluded(self):
+        layers, chosen, plugs = partial_fixture("opaque")
+        before = sample(plugs)
+        with self.assertRaises(ValueError):
+            merge_layers(chosen)
+        self.assertCountEqual(cmds.ls(type="animLayer"), layers)
+        self.check_values(plugs, before)
+
+
 class NativeTests(unittest.TestCase):
     check_stack = MergeTests.check_stack
     check_result = MergeTests.check_result
     check_values = MergeTests.check_values
+
+    exercise = SelectiveTests.exercise
+
+    def test_partial(self):
+        for case in ("simple", "mixed", "parent", "gap", "siblings", "unique"):
+            with self.subTest(case=case):
+                self.exercise(case, fastMergeNative.merge_layers)
 
     def test_stacks(self):
         for override, nested, passthrough in [
@@ -223,7 +362,7 @@ class NativeTests(unittest.TestCase):
     def test_rejected_stack(self):
         layers, plugs, _ = fixture(False, False, True)
         with self.assertRaises(ValueError):
-            fastMergeNative.merge_layers(layers[:2])
+            fastMergeNative.merge_layers([layers[0]])
         for field in ("mute", "solo"):
             cmds.setAttr(layers[-1] + "." + field, True)
             with self.assertRaises(ValueError):
@@ -283,6 +422,7 @@ if __name__ == "__main__":
         cmds.evaluationManager(mode="off")
         print("Testing Maya", cmds.about(version=True), flush=True)
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(MergeTests)
+        suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(SelectiveTests))
         if "--native" in sys.argv:
             import fastMergeNative
 

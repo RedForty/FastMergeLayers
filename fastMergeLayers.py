@@ -455,7 +455,7 @@ def _capture(attrs, frames):
     return columns
 
 
-def _verify(attrs, frames, columns):
+def _verify_values(attrs, frames, columns):
     readers = _readers(attrs)
     kinds = [cmds.getAttr(a, type=True) for a in attrs]
     for i, frame in enumerate(frames):
@@ -464,6 +464,10 @@ def _verify(attrs, frames, columns):
             value = read()
             if not acceptable(value, col[i], kind):
                 raise ValueError(f"{attr} frame {frame}: {value!r} != {col[i]!r}")
+
+
+def _verify(attrs, frames, columns):
+    _verify_values(attrs, frames, columns)
     expected = list(frames)
     for attr in attrs:
         if cmds.keyframe(attr, query=True, timeChange=True) != expected:
@@ -471,10 +475,14 @@ def _verify(attrs, frames, columns):
 
 
 def _replace(root, sources, attrs, frames, columns, types):
-    times = om.MTimeArray([om.MTime(f, om.MTime.uiUnit()) for f in frames])
     cmds.delete(sources)
     if set(cmds.ls(type="animLayer")) != {root}:
         raise RuntimeError("Unexpected layer stack")
+    _write_curves(attrs, frames, columns, types)
+
+
+def _write_curves(attrs, frames, columns, types):
+    times = om.MTimeArray([om.MTime(f, om.MTime.uiUnit()) for f in frames])
     for attr, values, kind in zip(attrs, columns, types):
         source = cmds.connectionInfo(attr, sourceFromDestination=True)
         if source:
@@ -503,7 +511,7 @@ class Unsupported(ValueError):
     """A valid selection that needs Maya's native merge."""
 
 
-def _plan(layers, root):
+def _plan(layers, root, *, ranks=None):
     sources = [layer for layer in layers if layer != root]
     attrs = sorted(
         {
@@ -514,6 +522,25 @@ def _plan(layers, root):
     )
     if not attrs:
         raise ValueError("No animated layer attributes to merge")
+    controls = set(layers)
+    if ranks is not None:
+        # A rotation blend can couple all three axes. Include inputs and
+        # ancestor weights that can change the result outside playback.
+        expanded = set(attrs)
+        low, high = min(map(ranks.get, layers)), max(map(ranks.get, layers))
+        checked = set()
+        for attr in attrs:
+            if attr.rsplit(".", 1)[-1][:-1] != "rotate" or attr[:-1] in checked:
+                continue
+            checked.add(attr[:-1])
+            if any(
+                node
+                and low <= rank <= high
+                and cmds.getAttr(node + ".accumulationMode")
+                for rank, _, node, _ in _chain(attr, ranks)
+            ):
+                expanded.update(attr[:-1] + axis for axis in "XYZ")
+        attrs = sorted(expanded)
     expected = {
         "translate": "animCurveTL",
         "rotate": "animCurveTA",
@@ -565,6 +592,14 @@ def _plan(layers, root):
             "animBlendNodeAdditiveScale",
             "animBlendNodeAdditiveRotation",
         ):
+            if ranks is not None:
+                layer = _source(node + ".weightB").split(".")[0]
+                if (
+                    not layer
+                    or _source(node + ".weightA") != layer + ".backgroundWeight"
+                ):
+                    raise Unsupported("Nonstandard blend weights on " + node)
+                controls.add(layer)
             if cmds.getAttr(node + ".nodeState") != 0:
                 raise Unsupported("Nonstandard node state on " + node)
             rotation = kind == "animBlendNodeAdditiveRotation"
@@ -576,7 +611,7 @@ def _plan(layers, root):
         else:
             raise Unsupported("Unsupported input " + src)
 
-    for layer in layers:
+    def inspect_layer(layer):
         for field in (
             "rotationAccumulationMode",
             "scaleAccumulationMode",
@@ -588,6 +623,7 @@ def _plan(layers, root):
             if _source(layer + "." + field):
                 raise Unsupported("Driven layer setting " + layer + "." + field)
         inspect(layer + ".weight", True)
+
     for attr in attrs:
         obj, field = attr.split(".", 1)
         if cmds.getAttr(attr, lock=True):
@@ -600,6 +636,14 @@ def _plan(layers, root):
             raise Unsupported("Non-TRS attribute " + attr)
         types.append(expected[field[:-1]])
         inspect(attr)
+    if ranks is not None:
+        for layer in list(controls):
+            while layer and layer != root:
+                layer = cmds.animLayer(layer, q=True, parent=True)
+                if layer:
+                    controls.add(layer)
+    for layer in controls:
+        inspect_layer(layer)
     if not spans:
         raise Unsupported("No keyed span")
     return sources, attrs, types, range(floor(min(spans)), ceil(max(spans)) + 1)
@@ -655,8 +699,261 @@ def _commit(root, sources, attrs, types, frames, columns, reference):
     return "optimized"
 
 
-def merge_layers(layers, *, legacy=False, delete_baked=True, validate=False):
-    """Merge an explicit list. validate=True also checks evaluated scene values."""
+def _layer_order(root):
+    yield root
+    for child in cmds.animLayer(root, q=True, children=True) or []:
+        yield from _layer_order(child)
+
+
+def _chain(attr, ranks):
+    """Walk from the visible result toward the base, retaining the downstream plug."""
+    path = attr
+    previous = len(ranks)
+    while True:
+        src = _source(path)
+        if not src:
+            break
+        node, field = src.split(".", 1)
+        if not cmds.nodeType(node).startswith("animBlendNode"):
+            break
+        layer = _source(node + ".weightB").split(".")[0]
+        if (
+            layer not in ranks
+            or ranks[layer] >= previous
+            or not field.startswith("output")
+        ):
+            raise Unsupported("Unexpected layer order on " + attr)
+        previous = ranks[layer]
+        axis = field[6:]
+        yield previous, path, node, axis
+        path = node + ".inputA" + axis
+    yield 0, path, None, ""
+
+
+def _boundary(attr, ranks, limit):
+    return next(path for rank, path, _, _ in _chain(attr, ranks) if rank <= limit)
+
+
+def _divide(value, gain):
+    if abs(gain) > 1e-12:
+        return value / gain
+    if abs(value) <= 1e-9:
+        return 0.0
+    raise Unsupported(
+        "An unselected layer blocks the merged result at this stack position"
+    )
+
+
+def _undo_gap(targets, ranks, gaps, frames):
+    """Invert untouched layers between selected ones, from top to bottom."""
+    times = [om.MTime(t, om.MTime.uiUnit()) for t in frames]
+    cache = {}
+    groups = {}
+    for attr in targets:
+        for rank, path, node, axis in _chain(attr, ranks):
+            if rank in gaps:
+                groups.setdefault((rank, node), {})[axis] = (attr, path)
+    for (_, node), entries in sorted(groups.items(), reverse=True):
+        u, v = weights(node, times, cache)
+        mode = (
+            cmds.getAttr(node + ".accumulationMode")
+            if cmds.objExists(node + ".accumulationMode")
+            else 0
+        )
+        if mode and cmds.nodeType(node) == "animBlendNodeAdditiveRotation":
+            if set(entries) != set("XYZ"):
+                raise Unsupported("Incomplete quaternion rotation on " + node)
+            names = [entries[axis][0] for axis in "XYZ"]
+            left, right = [
+                capture([node + ".input" + side + axis for axis in "XYZ"], frames)
+                for side in "AB"
+            ]
+            orders = capture([node + ".rotateOrder"], frames)[0]
+            for i, (a, b, order, x, y) in enumerate(
+                zip(zip(*left), zip(*right), orders, u, v)
+            ):
+                order = int(order)
+                desired = om.MEulerRotation(
+                    *(targets[k][i] for k in names), order
+                ).asQuaternion()
+                qb = om.MEulerRotation(*b, order).asQuaternion()
+                if mode == 1:
+                    q = power(qb, y).inverse() * desired
+                elif x == 0:
+                    # The final independent verification decides whether this pose is reachable.
+                    q = om.MEulerRotation(*a, order).asQuaternion()
+                else:
+                    total = x + y
+                    q = power(
+                        om.MQuaternion.slerp(power(qb, total), desired, total / x),
+                        1 / total,
+                    )
+                e = q.asEulerRotation().reorder(order)
+                for key, value in zip(names, (e.x, e.y, e.z)):
+                    targets[key][i] = value
+        else:
+            for axis, (attr, path) in entries.items():
+                left, out, right = capture(
+                    [node + ".inputA" + axis, path, node + ".inputB" + axis], frames
+                )
+                for i, (a, o, x) in enumerate(zip(left, out, u)):
+                    delta = targets[attr][i] - o
+                    if mode:
+                        # Multiplicative scale is a signed power of the lower scale.
+                        if abs(delta) <= 1e-12:
+                            targets[attr][i] = a
+                            continue
+                        factor = _weighted_scale(right[i], v[i])
+                        value = _divide(targets[attr][i], factor)
+                        if x == 0:
+                            raise Unsupported(
+                                "Opaque scale override blocks the selected layers"
+                            )
+                        targets[attr][i] = _weighted_scale(value, 1 / x)
+                    else:
+                        targets[attr][i] = a + _divide(delta, x)
+
+
+def _selective(layers, root, validate=False, native=None):
+    order = list(_layer_order(root))
+    ranks = {layer: i for i, layer in enumerate(order)}
+    selected = set(layers)
+    if not selected <= ranks.keys() or not _standard_stack():
+        raise Unsupported("Selective merge needs an unmuted, unsoloed standard stack")
+    first, last = min(map(ranks.get, selected)), max(map(ranks.get, selected))
+    dest = order[first]
+    remove = [l for l in reversed(order) if l in selected and l != dest]
+    for layer in remove:
+        if set(cmds.animLayer(layer, q=True, children=True) or []) - selected:
+            raise Unsupported("Include the children of removed layer " + layer)
+    gaps = {ranks[l] for l in order[first:last] if l not in selected}
+    parent = cmds.animLayer(dest, q=True, parent=True) if first else None
+    keep_weight = bool(
+        first and set(cmds.animLayer(dest, q=True, children=True) or []) - selected
+    )
+    # Changing a parent's weight also changes every unselected child.
+    gain_layer = dest if keep_weight else parent
+    nested = gain_layer and gain_layer != root
+    if (gaps or nested) and native:
+        cmds.warning("Using the verified Python solver for separated or nested layers.")
+        native = None
+    _, attrs, types, frames = _plan(layers, root, ranks=ranks)
+    # Read the output directly below the first untouched layer above the
+    # selection. Lower additive motion is subtracted, never baked twice.
+    upper = [_boundary(a, ranks, last) for a in attrs]
+    override = bool(
+        first
+        and not keep_weight
+        and any(cmds.getAttr(l + ".override") for l in selected)
+    )
+    lower = (
+        [_boundary(a, ranks, first - 1) for a in attrs]
+        if first and not override
+        else []
+    )
+    reference = None
+    # A disjoint channel set can require inserting new destination blend nodes.
+    # Independently validate the final stack when membership changes.
+    new_members = first and set(attrs) - set(
+        cmds.animLayer(dest, q=True, attribute=True) or []
+    )
+    if native:
+        native.load()
+        cmds.fastMergeSample("begin", frames.start, len(frames), 4)
+    try:
+        with _without_ui_undo():
+            if validate or gaps or nested or override or new_members:
+                reference = _capture(attrs, frames)
+            if native:
+                data = native.capture(upper + lower)
+                cols = data[: len(attrs)]
+                if lower:
+                    cols = [
+                        cmds.fastMergeSample("sub", a, b)
+                        for a, b in zip(cols, data[len(attrs) :])
+                    ]
+            else:
+                data = capture(upper + lower, frames)
+                targets = {a: list(c) for a, c in zip(attrs, data)}
+                if gaps:
+                    _undo_gap(targets, ranks, gaps, frames)
+                cols = list(targets.values())
+                if lower:
+                    cols = [
+                        [x - y for x, y in zip(a, b)]
+                        for a, b in zip(cols, data[len(attrs) :])
+                    ]
+                if nested:
+                    times = [om.MTime(t, om.MTime.uiUnit()) for t in frames]
+                    inherited = _pair(gain_layer, root, times, {})
+                    if inherited is None:
+                        raise Unsupported("Unsupported parent weight")
+                    cols = [
+                        [_divide(x, w) for x, w in zip(col, inherited[1])]
+                        for col in cols
+                    ]
+                if not all(all(map(isfinite, col)) for col in cols):
+                    raise ValueError("Nonfinite selective bake")
+        with _transaction():
+            if first:
+                # Maya collapses the last blend to its current value. Keep the
+                # base input alive for channels that would lose all membership.
+                # When another blend survives, add membership after deletion
+                # so Undo restores the original chain in the correct order.
+                for a in sorted(new_members):
+                    if not any(
+                        rank and order[rank] not in remove
+                        for rank, *_ in _chain(a, ranks)
+                    ):
+                        cmds.animLayer(dest, e=True, attribute=a)
+            cmds.delete(remove)
+            if set(cmds.ls(type="animLayer")) != set(order) - set(remove):
+                raise RuntimeError("Unexpected change to unselected layers")
+            if first and not keep_weight:
+                src = _source(dest + ".weight")
+                if src:
+                    node = src.split(".")[0]
+                    if (
+                        cmds.nodeType(node) != "animCurveTU"
+                        or len(cmds.listConnections(src, s=False, d=True, p=True) or [])
+                        != 1
+                        or cmds.referenceQuery(node, isNodeReferenced=True)
+                        or cmds.lockNode(node, q=True, lock=True)[0]
+                        or cmds.listConnections(node + ".message", s=False, d=True)
+                    ):
+                        raise Unsupported("Protected or shared weight on " + dest)
+                    cmds.delete(node)
+                cmds.setAttr(dest + ".weight", 1)
+            if first:
+                cmds.animLayer(dest, e=True, override=override)
+                cmds.setAttr(dest + ".rotationAccumulationMode", 0)
+                cmds.setAttr(dest + ".scaleAccumulationMode", 0)
+                members = set(cmds.animLayer(dest, q=True, attribute=True) or [])
+                for a in attrs:
+                    if a not in members:
+                        cmds.animLayer(dest, e=True, attribute=a)
+                paths = [cmds.animLayer(dest, q=True, layeredPlug=a) for a in attrs]
+            else:
+                paths = [_boundary(a, ranks, 0) for a in attrs]
+            if not all(paths) or len(set(paths)) != len(attrs):
+                raise RuntimeError("Missing destination plugs")
+            if native:
+                native._write(paths, types, cols)
+            else:
+                _write_curves(paths, frames, cols, types)
+            if reference is not None:
+                with _without_ui_undo():
+                    _verify_values(attrs, frames, reference)
+        return "selective"
+    finally:
+        if native:
+            cmds.fastMergeSample("end")
+
+
+def merge_layers(
+    layers, *, legacy=False, delete_baked=True, validate=False, _native=None
+):
+    """Merge into the lowest selected layer. validate=True checks evaluated scene values."""
     root = cmds.animLayer(q=True, root=True)
     available = set(cmds.ls(type="animLayer") or [])
     if isinstance(layers, str):
@@ -677,13 +974,13 @@ def merge_layers(layers, *, legacy=False, delete_baked=True, validate=False):
             raise ValueError("Locked or referenced layer " + layer)
     time = cmds.currentTime(q=True)
     selection = om.MGlobal.getActiveSelectionList()
-    with pause():
+    with _native._drawing() if _native else pause():
         try:
             if legacy or not delete_baked:
                 return _legacy(layers, delete_baked)
+            if set(layers) != available:
+                return _selective(layers, root, validate, _native)
             try:
-                if set(layers) != available:
-                    raise Unsupported("Partial layer selection")
                 sources, attrs, types, frames = _plan(layers, root)
                 with _without_ui_undo():
                     columns = capture(attrs, frames)
